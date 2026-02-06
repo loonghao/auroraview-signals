@@ -212,29 +212,34 @@ impl<T: Clone + Send + 'static> Signal<T> {
     /// signal.emit("Hello".to_string());
     /// ```
     pub fn emit(&self, value: T) {
-        let handlers = self.handlers.read();
-        let count = handlers.len();
-
-        tracing::trace!(
-            signal_name = ?self.name,
-            handler_count = count,
-            "Emitting signal"
-        );
-
-        for handler in handlers.values() {
+        // Clone handlers before calling them to avoid holding the read lock
+        // during handler execution. This prevents deadlocks when a handler
+        // calls connect/disconnect on the same signal.
+        let handlers: Vec<Handler<T>> = {
+            let guard = self.handlers.read();
+            tracing::trace!(
+                signal_name = ?self.name,
+                handler_count = guard.len(),
+                "Emitting signal"
+            );
+            guard.values().cloned().collect()
+        };
+        // Lock released here — handlers can now freely connect/disconnect
+        for handler in &handlers {
             handler(value.clone());
         }
     }
 
     /// Emit a value and return the number of handlers that received it
     pub fn emit_count(&self, value: T) -> usize {
-        let handlers = self.handlers.read();
+        let handlers: Vec<Handler<T>> = {
+            let guard = self.handlers.read();
+            guard.values().cloned().collect()
+        };
         let count = handlers.len();
-
-        for handler in handlers.values() {
+        for handler in &handlers {
             handler(value.clone());
         }
-
         count
     }
 
@@ -250,8 +255,10 @@ impl<T: Clone + Send + 'static> Signal<T> {
 
     /// Disconnect all handlers
     pub fn disconnect_all(&self) {
-        let count = self.handlers.write().len();
-        self.handlers.write().clear();
+        // Use a single write lock to avoid TOCTOU race condition
+        let mut handlers = self.handlers.write();
+        let count = handlers.len();
+        handlers.clear();
         tracing::trace!(
             signal_name = ?self.name,
             disconnected_count = count,
@@ -441,5 +448,79 @@ mod tests {
 
         // Sum of 0..10 = 45
         assert_eq!(count.load(Ordering::SeqCst), 45);
+    }
+
+    #[test]
+    fn test_emit_handler_can_disconnect_without_deadlock() {
+        // This test verifies the clone-before-iterate fix:
+        // A handler that calls disconnect on the same signal must not deadlock.
+        let signal = Arc::new(Signal::<i32>::new());
+        let call_count = Arc::new(AtomicUsize::new(0));
+
+        let s_clone = signal.clone();
+        let cc = call_count.clone();
+        let conn = signal.connect(move |_| {
+            cc.fetch_add(1, Ordering::SeqCst);
+            // Attempt to disconnect self during emit — this would deadlock
+            // with the old implementation that held the read lock.
+            s_clone.disconnect_all();
+        });
+
+        // This should NOT deadlock
+        signal.emit(42);
+
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
+        // After disconnect_all, no handlers remain
+        assert_eq!(signal.handler_count(), 0);
+        let _ = conn; // suppress unused warning
+    }
+
+    #[test]
+    fn test_emit_handler_can_connect_without_deadlock() {
+        // A handler that calls connect on the same signal must not deadlock.
+        let signal = Arc::new(Signal::<i32>::new());
+        let call_count = Arc::new(AtomicUsize::new(0));
+
+        let s_clone = signal.clone();
+        let cc = call_count.clone();
+        signal.connect(move |_| {
+            cc.fetch_add(1, Ordering::SeqCst);
+            // Connect a new handler during emit
+            s_clone.connect(|_| {});
+        });
+
+        signal.emit(1);
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
+        // Original handler + newly connected handler
+        assert_eq!(signal.handler_count(), 2);
+    }
+
+    #[test]
+    fn test_disconnect_all_concurrent() {
+        use std::thread;
+
+        let signal = Arc::new(Signal::<i32>::new());
+
+        // Add many handlers
+        for _ in 0..100 {
+            signal.connect(|_| {});
+        }
+        assert_eq!(signal.handler_count(), 100);
+
+        // Concurrent disconnect_all from multiple threads
+        let handles: Vec<_> = (0..10)
+            .map(|_| {
+                let s = signal.clone();
+                thread::spawn(move || {
+                    s.disconnect_all();
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(signal.handler_count(), 0);
     }
 }

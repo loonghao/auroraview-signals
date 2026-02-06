@@ -270,22 +270,7 @@ impl EventBus {
             return Ok(());
         }
 
-        // Find the bridge and emit
-        // Note: This is a simplified implementation. In production,
-        // you might want to keep a HashMap of bridges by name.
-        for name in self.bridges.bridge_names() {
-            if name == bridge_name {
-                // We can't directly access the bridge, so we emit to all
-                // and rely on the bridge to filter by name.
-                // This is a limitation of the current design.
-                return self.bridges.emit(event, data);
-            }
-        }
-
-        Err(BridgeError::Other(format!(
-            "Bridge not found: {}",
-            bridge_name
-        )))
+        self.bridges.emit_to_named(bridge_name, event, data)
     }
 
     // ========================================================================
@@ -581,5 +566,39 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 1);
 
         global_bus().off("global:test", conn);
+    }
+
+    #[test]
+    fn test_emit_to_targets_specific_bridge() {
+        let bus = EventBus::new();
+        let count_a = Arc::new(AtomicUsize::new(0));
+        let count_b = Arc::new(AtomicUsize::new(0));
+
+        let ca = count_a.clone();
+        let cb = count_b.clone();
+
+        bus.add_bridge(CallbackBridge::new("bridge_a", move |_, _| {
+            ca.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        bus.add_bridge(CallbackBridge::new("bridge_b", move |_, _| {
+            cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+
+        // emit_to should only reach bridge_a, not bridge_b
+        bus.emit_to("bridge_a", "test:event", json!(null)).unwrap();
+
+        assert_eq!(count_a.load(Ordering::SeqCst), 1);
+        assert_eq!(count_b.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_emit_to_nonexistent_bridge() {
+        let bus = EventBus::new();
+        bus.add_bridge(CallbackBridge::new("bridge_a", |_, _| Ok(())));
+
+        let result = bus.emit_to("nonexistent", "test:event", json!(null));
+        assert!(result.is_err());
     }
 }
